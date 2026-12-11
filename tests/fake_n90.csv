@@ -1,0 +1,5 @@
+modality,class,n90_px,note,max_recall,n_gt
+rgb,person,18.0,FAKE,0.95,1000
+rgb,car,14.0,FAKE,0.97,1000
+thermal,person,10.0,FAKE,0.96,1000
+thermal,car,12.0,FAKE,0.98,1000
