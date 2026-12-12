@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from pot_analysis import greedy_match, iou_matrix, size_bin, size_px  # noqa: E402
+from pot_analysis import greedy_match, iou_matrix, n90_is_upper_bound, size_bin, size_px  # noqa: E402
 from pot_plot import binned_recall, n90_interp  # noqa: E402
 
 
@@ -71,6 +71,19 @@ def test_binned_recall_end_to_end():
     assert r[c < 10].max() == 0.0 and r[c > 13].min() == 1.0
     val, _ = n90_interp(c, r)
     assert 10 < val < 13, val
+
+
+def test_n90_upper_bound_flag():
+    # only 10 targets < 8 px (all missed) -> bin skipped; 8-16 px bin is already at 95% -> upper bound
+    sizes = [5] * 10 + [12] * 100 + [40] * 100
+    det = [0] * 10 + [1] * 95 + [0] * 5 + [1] * 100
+    assert n90_is_upper_bound(sizes, det) is True
+    # 50 small targets, all missed -> the curve does drop below 90% -> real crossing, not a bound
+    sizes2 = [5] * 50 + [12] * 100 + [40] * 100
+    det2 = [0] * 50 + [1] * 95 + [0] * 5 + [1] * 100
+    assert n90_is_upper_bound(sizes2, det2) is False
+    # no bin with >= 30 samples at all -> False
+    assert n90_is_upper_bound([5, 12, 40], [1, 1, 1]) is False
 
 
 if __name__ == "__main__":

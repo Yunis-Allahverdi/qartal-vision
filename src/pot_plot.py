@@ -5,6 +5,10 @@ Recall is computed in fine log-spaced bins; each bin is placed at the geometric
 mean of its edges. N90 is linearly interpolated between the last bin below the
 target and the first bin at/above it.
 
+n90_is_upper_bound = True when the smallest coarse size bin (<8, 8-16, ...) with
+>= 30 GT boxes already reaches the target: the real N90 is then at or below the value.
+CSVs with an altitude_m column also get results/<modality>_by_altitude.csv.
+
 Example:
     python src/pot_plot.py results/pot_rgb.csv results/pot_thermal.csv
 """
@@ -16,6 +20,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+from pot_analysis import altitude_table, n90_is_upper_bound
 
 FINE_EDGES = [2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 256, 1024]
 COLORS = {"rgb": "#2a6fdb", "thermal": "#d9480f"}
@@ -74,12 +80,21 @@ def main():
                 print(f"     size~{ci:6.1f}px  recall={ri:.3f}  n={ni}")
             val, note = n90_interp(c, r, args.target)
             print(f"  -> N{int(args.target * 100)} = {val:.1f} px  {note}")
+            upper = n90_is_upper_bound(g["size_px"], g["detected"], args.target)
+            print(f"     n90_is_upper_bound = {upper}")
             n90_rows.append({"modality": modality, "class": cls, "n90_px": round(val, 2), "note": note,
-                             "max_recall": round(float(r.max()), 3) if len(r) else np.nan, "n_gt": len(g)})
+                             "max_recall": round(float(r.max()), 3) if len(r) else np.nan, "n_gt": len(g),
+                             "n90_is_upper_bound": upper})
             ax.plot(c, r, STYLES.get(cls, ":"), marker="o", ms=4, color=COLORS.get(modality),
                     label=f"{modality} / {cls}")
             if np.isfinite(val):
                 ax.axvline(val, color=COLORS.get(modality, "gray"), ls=STYLES.get(cls, ":"), lw=0.8, alpha=0.5)
+        if "altitude_m" in df:
+            alt = altitude_table(df)
+            alt_path = Path(args.out_csv).parent / f"{modality}_by_altitude.csv"
+            alt.to_csv(alt_path, index=False)
+            print(f"  recall per altitude -> {alt_path}")
+            print(alt.to_string(index=False))
 
     ax.axhline(args.target, color="black", lw=1, ls=":")
     ax.text(ax.get_xlim()[0] if ax.lines else 2, args.target + 0.01, f"recall = {args.target}", fontsize=8)

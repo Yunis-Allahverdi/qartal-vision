@@ -14,3 +14,6 @@ runs/
 # generated media
 outputs/
 *.mp4
+
+# model weights (from the Kaggle notebook output)
+weights/

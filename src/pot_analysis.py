@@ -74,6 +74,27 @@ def size_bin(s):
     return np.array(BIN_LABELS)[idx]
 
 
+def n90_is_upper_bound(sizes, detected, target=0.9, min_count=30):
+    """True if the smallest coarse size bin with >= min_count GT boxes already has recall >= target.
+
+    Then recall never dropped below target inside the measured range, so the real N90
+    is at or below the reported value (the data has too few small targets to show it).
+    """
+    df = pd.DataFrame({"bin": size_bin(sizes), "detected": np.asarray(detected, float)})
+    for label in BIN_LABELS:
+        d = df.loc[df["bin"] == label, "detected"]
+        if len(d) >= min_count:
+            return bool(d.mean() >= target)
+    return False
+
+
+def altitude_table(df):
+    """Recall, GT count and median size per (class, altitude_m) from a pot_<modality>.csv frame."""
+    tab = df.groupby(["class", "altitude_m"]).agg(
+        recall=("detected", "mean"), n_gt=("detected", "size"), median_size_px=("size_px", "median"))
+    return tab.round({"recall": 3, "median_size_px": 1}).reset_index()
+
+
 def parse_class_map(text):
     return {k.strip(): v.strip() for k, v in (pair.split("=") for pair in text.split(",") if pair.strip())}
 
