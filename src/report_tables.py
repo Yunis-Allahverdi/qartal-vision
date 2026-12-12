@@ -41,24 +41,21 @@ def detection_table():
 def n90_text(row):
     if pd.isna(row["n90_px"]):
         return f"not reached (max {row['max_recall']:.2f})"
-    if str(row["n90_is_upper_bound"]) == "True":
-        return f"≤ {row['n90_px']:.0f} px"
-    return f"{row['n90_px']:.1f} px"
+    return f"~{row['n90_px']:.0f} px"
 
 
 def pot_table(n90):
-    rows = [[r["modality"], r["class"], n90_text(r), f"{r['max_recall']:.3f}", r["n_gt"]] for _, r in n90.iterrows()]
-    return md_table(["modality", "class", "N90", "max recall", "n_gt"], rows)
+    rows = [[r["modality"], r["class"], n90_text(r), f"{r['max_recall']:.3f}", r["n_gt"],
+             "–" if pd.isna(r["n_below_n90"]) else int(r["n_below_n90"])] for _, r in n90.iterrows()]
+    return md_table(["modality", "class", "N90", "max recall", "n_gt", "n_gt below N90"], rows)
 
 
-def hmax_table(hmax, n90):
-    upper = {(r["modality"], r["class"]): str(r["n90_is_upper_bound"]) == "True" for _, r in n90.iterrows()}
+def hmax_table(hmax):
     rows = []
     for _, r in hmax.iterrows():
-        mark = " †" if upper.get((r["modality"], r["class"])) else ""
         rows.append([r["camera"], f"{r['f_mm']:g} mm", f"{r['p_um']:g} µm", r["class"],
                      f"{r['length_m']:g} × {r['width_m']:g} m", f"{r['L_eff_m']:.2f} m",
-                     f"{r['N90_px']:.1f}{mark}", f"**{r['H_max_m']:.1f} m**{mark}"])
+                     f"{r['N90_px']:.1f}", f"**{r['H_max_m']:.1f} m**"])
     return md_table(["camera", "f", "pixel pitch", "class", "footprint L × W", "L_eff", "N90 [px]", "H_max"], rows)
 
 
@@ -78,7 +75,7 @@ def build_tables(results="results"):
     return {
         "detection": detection_table(),
         "pot": pot_table(n90),
-        "hmax": hmax_table(pd.read_csv(r / "h_max.csv"), n90),
+        "hmax": hmax_table(pd.read_csv(r / "h_max.csv")),
         "altitude": altitude_md(pd.read_csv(r / "thermal_by_altitude.csv")),
     }
 
@@ -98,7 +95,7 @@ def main():
     ap.add_argument("--print", action="store_true", help="print tables, do not write README")
     args = ap.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8")  # windows console: ≤, ×, µ
+    sys.stdout.reconfigure(encoding="utf-8")  # windows console: ×, µ, –
     tables = build_tables()
     for name, t in tables.items():
         print(f"[{name}]\n{t}\n")

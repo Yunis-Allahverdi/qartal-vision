@@ -1,5 +1,5 @@
-modality,class,n90_px,note,max_recall,n_gt,n90_is_upper_bound
-rgb,car,53.72,,0.961,14064,False
-rgb,person,,never,0.85,13969,False
-thermal,car,18.34,,1.0,1339,True
-thermal,person,10.91,,0.946,2611,True
+modality,class,n90_px,note,max_recall,n_gt,n_below_n90
+rgb,car,53.72,,0.961,14064,10751
+rgb,person,,never,0.85,13969,
+thermal,car,18.34,,1.0,1339,48
+thermal,person,10.91,,0.946,2611,299

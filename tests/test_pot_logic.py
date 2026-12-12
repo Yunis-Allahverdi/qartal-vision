@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from pot_analysis import greedy_match, iou_matrix, n90_is_upper_bound, size_bin, size_px  # noqa: E402
-from pot_plot import binned_recall, n90_interp  # noqa: E402
+from pot_analysis import greedy_match, iou_matrix, size_bin, size_px  # noqa: E402
+from pot_plot import binned_recall, n90_interp, n_below  # noqa: E402
 
 
 def test_iou_basic():
@@ -73,17 +73,11 @@ def test_binned_recall_end_to_end():
     assert 10 < val < 13, val
 
 
-def test_n90_upper_bound_flag():
-    # only 10 targets < 8 px (all missed) -> bin skipped; 8-16 px bin is already at 95% -> upper bound
-    sizes = [5] * 10 + [12] * 100 + [40] * 100
-    det = [0] * 10 + [1] * 95 + [0] * 5 + [1] * 100
-    assert n90_is_upper_bound(sizes, det) is True
-    # 50 small targets, all missed -> the curve does drop below 90% -> real crossing, not a bound
-    sizes2 = [5] * 50 + [12] * 100 + [40] * 100
-    det2 = [0] * 50 + [1] * 95 + [0] * 5 + [1] * 100
-    assert n90_is_upper_bound(sizes2, det2) is False
-    # no bin with >= 30 samples at all -> False
-    assert n90_is_upper_bound([5, 12, 40], [1, 1, 1]) is False
+def test_n_below_n90():
+    sizes = [3, 7.9, 8, 10.9, 11, 40]
+    assert n_below(sizes, 11.0) == 4   # strictly smaller than N90
+    assert n_below(sizes, 2.0) == 0
+    assert n_below(sizes, float("nan")) is None  # no N90 -> no count
 
 
 if __name__ == "__main__":

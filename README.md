@@ -37,8 +37,9 @@ flight video ─► track.py (ByteTrack) ─► target_lock.py (PID gimbal sim)
 
 > With YOLO11n, a car must cover ~54 px in RGB but only ~18 px in thermal to reach 90% recall.
 > For a 13 mm / 12 µm thermal camera this means cars stay detectable up to ~170 m, while people
-> need ~11 px, which limits that camera to ~40 m (nadir view). Thermal N90 values are upper
-> bounds: HIT-UAV has almost no targets below 8 px.
+> need ~11 px, which limits that camera to ~40 m (nadir view). Thermal estimates rest on few
+> small targets (HIT-UAV has almost no objects below 8 px), so the low-pixel end of the thermal
+> curve is poorly measured.
 
 Tables below are generated from `results/*.csv` by `python src/report_tables.py`.
 
@@ -57,16 +58,16 @@ Training curves: [VisDrone](results/visdrone_results.png), [HIT-UAV](results/hit
 ### Pixels-on-target
 
 N90 = smallest object size `sqrt(w·h)` at which recall reaches 0.9 (VisDrone val, HIT-UAV test).
-"≤" marks an upper bound: the smallest size bin with ≥ 30 targets is already above 90% recall,
-so the real threshold is at or below this value.
+"n_gt below N90" is the number of targets smaller than N90, i.e. how much data supports the
+curve below the threshold.
 
 <!-- table:pot -->
-| modality | class | N90 | max recall | n_gt |
-|---|---|---|---|---|
-| rgb | car | 53.7 px | 0.961 | 14064 |
-| rgb | person | not reached (max 0.85) | 0.850 | 13969 |
-| thermal | car | ≤ 18 px | 1.000 | 1339 |
-| thermal | person | ≤ 11 px | 0.946 | 2611 |
+| modality | class | N90 | max recall | n_gt | n_gt below N90 |
+|---|---|---|---|---|---|
+| rgb | car | ~54 px | 0.961 | 14064 | 10751 |
+| rgb | person | not reached (max 0.85) | 0.850 | 13969 | – |
+| thermal | car | ~18 px | 1.000 | 1339 | 48 |
+| thermal | person | ~11 px | 0.946 | 2611 | 299 |
 <!-- /table:pot -->
 
 ![recall vs object size](results/pot_curve.png)
@@ -81,11 +82,10 @@ L_eff = sqrt(length · width) of the footprint seen from above.
 | camera | f | pixel pitch | class | footprint L × W | L_eff | N90 [px] | H_max |
 |---|---|---|---|---|---|---|---|
 | RGB 4.5mm / 1.55um | 4.5 mm | 1.55 µm | car | 4.5 × 1.8 m | 2.85 m | 53.7 | **153.8 m** |
-| Thermal 640x512 13mm / 12um | 13 mm | 12 µm | person | 0.5 × 0.3 m | 0.39 m | 10.9 † | **38.5 m** † |
-| Thermal 640x512 13mm / 12um | 13 mm | 12 µm | car | 4.5 × 1.8 m | 2.85 m | 18.3 † | **168.1 m** † |
+| Thermal 640x512 13mm / 12um | 13 mm | 12 µm | person | 0.5 × 0.3 m | 0.39 m | 10.9 | **38.5 m** |
+| Thermal 640x512 13mm / 12um | 13 mm | 12 µm | car | 4.5 × 1.8 m | 2.85 m | 18.3 | **168.1 m** |
 <!-- /table:hmax -->
 
-† N90 is an upper bound, so this H_max is conservative (a lower bound).
 RGB person is skipped: recall never reaches 0.9.
 
 ### Thermal recall vs altitude (HIT-UAV test)
@@ -121,6 +121,8 @@ first-order motor) keeps the locked target under the crosshair.
   difference is an observed gap on these datasets, not a controlled sensor comparison.
 - The VisDrone model is undertrained (50 epochs, still improving).
 - HIT-UAV covers only 60–130 m; H_max outside that range is an extrapolation from the pixel model.
+- Thermal estimates rest on few small targets: HIT-UAV has almost no objects below 8 px, so the
+  low-pixel end of the thermal curve (and thermal N90) is poorly measured.
 - H_max assumes a nadir view and a fixed target footprint; oblique views change the apparent size.
 - The gimbal is simulated on pre-recorded video, not a real control loop.
 

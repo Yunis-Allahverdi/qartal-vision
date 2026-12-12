@@ -5,8 +5,8 @@ Recall is computed in fine log-spaced bins; each bin is placed at the geometric
 mean of its edges. N90 is linearly interpolated between the last bin below the
 target and the first bin at/above it.
 
-n90_is_upper_bound = True when the smallest coarse size bin (<8, 8-16, ...) with
->= 30 GT boxes already reaches the target: the real N90 is then at or below the value.
+n_below_n90 = number of GT boxes smaller than N90: how well the curve below the
+threshold is supported by data (few boxes -> the low-pixel end is poorly measured).
 CSVs with an altitude_m column also get results/<modality>_by_altitude.csv.
 
 Example:
@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from pot_analysis import altitude_table, n90_is_upper_bound
+from pot_analysis import altitude_table
 
 FINE_EDGES = [2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 256, 1024]
 COLORS = {"rgb": "#2a6fdb", "thermal": "#d9480f"}
@@ -58,6 +58,13 @@ def n90_interp(centers, recall, target=0.9):
     return float("nan"), "never"
 
 
+def n_below(sizes, n90):
+    """Number of GT boxes with size_px < n90 (None if there is no N90)."""
+    if not np.isfinite(n90):
+        return None
+    return int((np.asarray(sizes, float) < n90).sum())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csvs", nargs="+", help="results/pot_<modality>.csv files")
@@ -80,11 +87,11 @@ def main():
                 print(f"     size~{ci:6.1f}px  recall={ri:.3f}  n={ni}")
             val, note = n90_interp(c, r, args.target)
             print(f"  -> N{int(args.target * 100)} = {val:.1f} px  {note}")
-            upper = n90_is_upper_bound(g["size_px"], g["detected"], args.target)
-            print(f"     n90_is_upper_bound = {upper}")
+            nb = n_below(g["size_px"], val)
+            print(f"     GT boxes below N90: {nb}")
             n90_rows.append({"modality": modality, "class": cls, "n90_px": round(val, 2), "note": note,
                              "max_recall": round(float(r.max()), 3) if len(r) else np.nan, "n_gt": len(g),
-                             "n90_is_upper_bound": upper})
+                             "n_below_n90": nb})
             ax.plot(c, r, STYLES.get(cls, ":"), marker="o", ms=4, color=COLORS.get(modality),
                     label=f"{modality} / {cls}")
             if np.isfinite(val):
@@ -111,6 +118,7 @@ def main():
     print(f"saved plot -> {args.out_png}")
 
     out = pd.DataFrame(n90_rows)
+    out["n_below_n90"] = out["n_below_n90"].astype("Int64")  # keep ints, empty when no N90
     Path(args.out_csv).parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(args.out_csv, index=False)
     print(f"saved N90 table -> {args.out_csv}")
