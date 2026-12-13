@@ -1,47 +1,147 @@
-"""Target lock: follow one track ID with a simulated 2-axis gimbal (PID + first-order motor).
+"""Target lock: follow one track ID with a simulated gimbal (virtual crop window + PID).
 
-The video is pre-recorded, so the gimbal is *virtual*: it has pan/tilt angles relative
-to the video camera axis, and its aim point is drawn as a crosshair. Each frame:
-    1. track objects (ByteTrack), pick the target ID
-    2. (dx, dy) = target center - frame center                [px]
-    3. target angle  = atan(dx / fx), atan(dy / fy)            [deg]
-    4. error         = target angle - gimbal angle             [deg]
-    5. PID(error)    -> rate command                           [deg/s]
-    6. motor:  rate += (cmd - rate) * dt / tau ; angle += rate * dt
-An inset shows the view through the virtual gimbal camera (crop around the aim point).
+No hardware. The "gimbal camera" is a window (CFG["window"] x frame size) that moves over the
+full video frame. Each frame:
+    1. error   = target center - window center                 [px, full-frame pixels]
+    2. command = PID(error), separately for pan (x) and tilt (y) [px/frame]
+    3. command clamped to +-max_rate (gimbal slew limit); window += command, kept inside the frame
+If the target ID is missing (LOST) the last command is held for `coast_frames` (coast), then the
+window stops. When the same ID reappears it is re-acquired (LOCKED) with the integral kept and
+the derivative reset (no kick). Before the first sighting the state is SEARCH.
 
-Outputs: <out>.mp4, <out>_error.png, <out>_log.csv
+Input is the tracks csv from track.py, so P-only and PID run on exactly the same tracks.
+
+Outputs:
+    results/target_lock_log.csv      per frame and controller: state, target, window, error, command
+    results/target_lock_metrics.csv  RMS error while LOCKED, % locked, settle time (P-only and PID)
+    assets/target_lock_error.png     error_x / error_y vs frame, P-only vs PID, lost frames shaded
+    assets/target_lock_demo.gif      the window view (PID): crosshair, target box, state, live error
 
 Example:
-    python src/target_lock.py --source flight.mp4 --weights runs/visdrone/weights/best.pt --target-id 3
+    python src/target_lock.py --source data/visdrone_vid/VisDrone2019-VID-val/sequences/uav0000117_02622_v \
+        --tracks results/tracks_uav0000117_02622_v.csv
 """
 import argparse
-import math
 from pathlib import Path
 
 import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from ultralytics import YOLO
+
+CFG = {
+    "window": 0.5,          # gimbal view = 50% of frame width and height
+    "max_rate": 30.0,       # slew limit [px/frame] (full-frame px; 900 px/s at 30 fps)
+    "coast_frames": 15,     # after loss: hold the last command this many frames, then stop
+    "i_limit": 1500.0,      # integral clamp [px*frame] (anti-windup)
+    "gains": {              # hand-tuned, dt = 1 frame; same kp so only I and D differ.
+        # kp = 0.1 = a slow gimbal. At kp >= 0.3 P-only and PID are within ~1 px on this track:
+        # the error is then dominated by short camera-pan bursts and detection jitter.
+        "P-only": {"kp": 0.1, "ki": 0.0, "kd": 0.0},
+        "PID": {"kp": 0.1, "ki": 0.03, "kd": 0.3},
+    },
+    "settle_tol": 0.05,     # settled when |error| < 5% of window width ...
+    "settle_hold": 10,      # ... for this many consecutive LOCKED frames
+    "fps": 30.0,            # video frame rate, for seconds in the report
+}
 
 
-def pid_step(err, state, kp, ki, kd, dt, i_limit=30.0):
-    """One PID step. state = dict(i=integral, prev=previous error). Returns command."""
-    state["i"] = float(np.clip(state["i"] + err * dt, -i_limit, i_limit))
+def pid_step(err, state, kp, ki, kd, dt=1.0, i_limit=30.0, out_limit=None):
+    """One PID step. state = dict(i=integral, prev=previous error). Returns command.
+
+    out_limit: clamp the command to +-out_limit; while clamped in the direction of the error,
+    the integral is not increased (conditional-integration anti-windup).
+    """
+    i_new = float(np.clip(state["i"] + err * dt, -i_limit, i_limit))
     d = 0.0 if state["prev"] is None else (err - state["prev"]) / dt
     state["prev"] = err
-    return kp * err + ki * state["i"] + kd * d
+    u = kp * err + ki * i_new + kd * d
+    if out_limit is not None:
+        u_sat = float(np.clip(u, -out_limit, out_limit))
+        if u_sat != u and np.sign(u) == np.sign(err):
+            i_new = state["i"]
+        u = u_sat
+    state["i"] = i_new
+    return u
 
 
-def motor_step(angle, rate, cmd, dt, tau, max_rate, limit):
-    """First-order motor: actual rate lags the command with time constant tau."""
-    cmd = float(np.clip(cmd, -max_rate, max_rate))
-    rate += (cmd - rate) * dt / max(tau, dt)
-    angle = float(np.clip(angle + rate * dt, -limit, limit))
-    return angle, rate, cmd
+def new_pid():
+    return {"i": 0.0, "prev": None}
+
+
+def simulate(target_xy, frames, frame_wh, gains, cfg=CFG, start_xy=None):
+    """Run the virtual gimbal over `frames`.
+
+    target_xy: {frame: (cx, cy)} target center, only for frames where the ID was tracked.
+    Returns a DataFrame: frame, state, tx, ty, win_x, win_y, err_x, err_y, cmd_x, cmd_y.
+    """
+    W, H = frame_wh
+    ww, wh = cfg["window"] * W, cfg["window"] * H
+    lo, hi = np.array([ww / 2, wh / 2]), np.array([W - ww / 2, H - wh / 2])
+    win = np.array(start_xy if start_xy is not None else (W / 2, H / 2), float)
+    pid = [new_pid(), new_pid()]
+    cmd = np.zeros(2)
+    seen, lost = False, 0
+    rows = []
+    for f in frames:
+        if f in target_xy:
+            t = np.asarray(target_xy[f], float)
+            if seen and lost:                       # re-acquire: no derivative kick
+                pid[0]["prev"] = pid[1]["prev"] = None
+            seen, lost, state = True, 0, "LOCKED"
+            err = t - win
+            cmd = np.array([pid_step(err[a], pid[a], gains["kp"], gains["ki"], gains["kd"],
+                                     i_limit=cfg["i_limit"], out_limit=cfg["max_rate"]) for a in (0, 1)])
+        else:
+            t, err = np.full(2, np.nan), np.full(2, np.nan)
+            if not seen:
+                state, cmd = "SEARCH", np.zeros(2)
+            else:
+                lost += 1
+                state = "LOST"
+                if lost > cfg["coast_frames"]:
+                    cmd = np.zeros(2)               # coast over: stop the gimbal
+                # else: hold the last command (coast)
+        rows.append({"frame": f, "state": state, "tx": t[0], "ty": t[1], "win_x": win[0], "win_y": win[1],
+                     "err_x": err[0], "err_y": err[1], "cmd_x": cmd[0], "cmd_y": cmd[1]})
+        win = np.clip(win + cmd, lo, hi)            # gimbal moves for the next frame
+    return pd.DataFrame(rows)
+
+
+def lock_metrics(log, window_w, cfg=CFG):
+    """RMS error while LOCKED, % locked (from first to last sighting), settle time after first lock."""
+    locked = log[log.state == "LOCKED"]
+    if locked.empty:
+        return {"rms_locked_px": np.nan, "rms_after_settle_px": np.nan, "pct_locked": 0.0,
+                "settle_frames": np.nan, "settle_s": np.nan}
+    e = np.hypot(locked.err_x, locked.err_y).values
+    span = log[(log.frame >= locked.frame.min()) & (log.frame <= locked.frame.max())]
+    tol, hold = cfg["settle_tol"] * window_w, cfg["settle_hold"]
+    settle = np.nan
+    for i in range(len(e) - hold + 1):
+        if (e[i:i + hold] < tol).all():
+            settle = int(locked.frame.iloc[i] - locked.frame.iloc[0])
+            break
+    after = locked[locked.frame >= locked.frame.iloc[0] + settle] if not np.isnan(settle) else locked.iloc[:0]
+    rms_after = float(np.sqrt(np.mean(after.err_x ** 2 + after.err_y ** 2))) if len(after) else np.nan
+    return {"rms_locked_px": round(float(np.sqrt(np.mean(e ** 2))), 1),
+            "rms_after_settle_px": round(rms_after, 1),
+            "pct_locked": round(100 * len(locked) / len(span), 1),
+            "settle_frames": settle,
+            "settle_s": round(settle / cfg["fps"], 2) if not np.isnan(settle) else np.nan}
+
+
+def lost_segments(log):
+    """[(first, last)] frame ranges where the state is LOST."""
+    segs, start = [], None
+    for f, s in zip(log.frame, log.state):
+        if s == "LOST" and start is None:
+            start = f
+        if s != "LOST" and start is not None:
+            segs.append((start, f - 1))
+            start = None
+    if start is not None:
+        segs.append((start, int(log.frame.iloc[-1])))
+    return segs
 
 
 def draw_cross(img, x, y, size, color, thick=2):
@@ -53,151 +153,153 @@ def draw_cross(img, x, y, size, color, thick=2):
     cv2.circle(img, (x, y), size // 3, color, 1)
 
 
+def plot_errors(logs, target, out_png):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+
+    colors = {"PID": "#257de0", "P-only": "#f47230"}
+    styles = {"PID": "-", "P-only": "--"}
+    ink, ink2 = "#191919", "#666666"
+    fig, axs = plt.subplots(2, 1, figsize=(9, 5.2), sharex=True)
+    segs = lost_segments(logs["PID"])
+    for ax, axis in zip(axs, ("x", "y")):
+        for a, b in segs:
+            ax.axvspan(a - 0.5, b + 0.5, color="#d9d9d9", lw=0)
+        for name in ("P-only", "PID"):
+            lg = logs[name]
+            ax.plot(lg.frame, lg[f"err_{axis}"], styles[name], color=colors[name], lw=2, label=name)
+        ax.axhline(0, color=ink2, lw=0.8)
+        ax.set_ylabel(f"error_{axis} [px]", color=ink)
+        ax.grid(alpha=0.25)
+        for s in ("top", "right"):
+            ax.spines[s].set_visible(False)
+        ax.tick_params(colors=ink2)
+    handles = axs[0].get_legend_handles_labels()[0] + [Patch(color="#d9d9d9", label="target lost (coast)")]
+    axs[0].legend(handles=handles, loc="upper right", frameon=False, ncol=3)
+    axs[1].set_xlabel("frame", color=ink)
+    axs[0].set_title(f"Target lock on track ID {target}: pixel error, target center - window center",
+                     color=ink, loc="left", fontsize=11)
+    fig.tight_layout()
+    Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=110)
+    plt.close(fig)
+
+
+def render_gif(source, log, tracks, target, frame_wh, gains, out_gif, gif_fps=10, gif_max=80, width=640,
+               cfg=CFG):
+    """Window view of the gimbal (from the log) with crosshair, target box, state and error."""
+    from track import read_frames, save_gif
+
+    W, H = frame_wh
+    ww, wh = int(cfg["window"] * W), int(cfg["window"] * H)
+    s = width / ww
+    height = round(wh * s)
+    step = max(1, round(cfg["fps"] / gif_fps))
+    by_frame = {f: g for f, g in tracks.groupby("frame")}
+    logi = log.set_index("frame")
+    first = int(log.frame.iloc[0])
+    frames = []
+    lost_n = 0
+    for k, img in read_frames(source, first, step * gif_max):
+        row = logi.loc[k]
+        lost_n = lost_n + 1 if row.state == "LOST" else 0
+        if (k - first) % step:
+            continue
+        x0 = int(np.clip(row.win_x - ww / 2, 0, W - ww))
+        y0 = int(np.clip(row.win_y - wh / 2, 0, H - wh))
+        view = cv2.resize(img[y0:y0 + wh, x0:x0 + ww], (width, height), interpolation=cv2.INTER_AREA)
+        view = cv2.bilateralFilter(view, 5, 30, 5)  # denoise before drawing so the overlay stays sharp
+        for t in by_frame.get(k, pd.DataFrame()).itertuples():
+            p1 = (int((t.x1 - x0) * s), int((t.y1 - y0) * s))
+            p2 = (int((t.x2 - x0) * s), int((t.y2 - y0) * s))
+            if t.id == target:
+                cv2.rectangle(view, p1, p2, (0, 0, 255), 2)
+                cv2.putText(view, f"ID{target}", (p1[0], max(p1[1] - 4, 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.45, (0, 0, 255), 1, cv2.LINE_AA)
+            else:
+                cv2.rectangle(view, p1, p2, (150, 150, 150), 1)
+        draw_cross(view, width / 2, height / 2, 22, (0, 255, 0), 2)
+        if row.state == "LOCKED":
+            state_txt, col = f"LOCKED  ID{target}", (0, 255, 0)
+            err_txt = f"err x={row.err_x:+5.0f}px  y={row.err_y:+5.0f}px"
+        elif row.state == "LOST":
+            state_txt, col = f"LOST  ID{target}  coast {min(lost_n, cfg['coast_frames'])}/{cfg['coast_frames']}", (0, 0, 255)
+            err_txt = "err  --"
+        else:
+            state_txt, col, err_txt = f"SEARCH  ID{target}", (0, 200, 255), "err  --"
+        lines = [(state_txt, col), (err_txt, (255, 255, 255)),
+                 (f"cmd x={row.cmd_x:+5.1f} y={row.cmd_y:+5.1f} px/f (max {cfg['max_rate']:.0f})", (255, 255, 255)),
+                 (f"PID kp={gains['kp']} ki={gains['ki']} kd={gains['kd']}  frame {k}", (200, 200, 200))]
+        view[:84, :400] = (view[:84, :400] * 0.35).astype(np.uint8)  # dark banner behind the text
+        for i, (txt, c) in enumerate(lines):
+            cv2.putText(view, txt, (8, 20 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(view, txt, (8, 20 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, c, 1, cv2.LINE_AA)
+        # mini-map: full frame with the gimbal window
+        mw = 150
+        mh = round(mw * H / W)
+        mini = cv2.resize(img, (mw, mh), interpolation=cv2.INTER_AREA)
+        m = mw / W
+        cv2.rectangle(mini, (int(x0 * m), int(y0 * m)), (int((x0 + ww) * m), int((y0 + wh) * m)), (0, 255, 0), 1)
+        if row.state == "LOCKED":
+            cv2.circle(mini, (int(row.tx * m), int(row.ty * m)), 2, (0, 0, 255), -1)
+        view[height - mh - 6:height - 6, width - mw - 6:width - 6] = mini
+        cv2.rectangle(view, (width - mw - 7, height - mh - 7), (width - 6, height - 6), (255, 255, 255), 1)
+        frames.append(view)
+    return save_gif(frames, out_gif, fps=gif_fps, denoise=False)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", default="yolo11n.pt")
-    ap.add_argument("--source", required=True)
-    ap.add_argument("--target-id", type=int, default=None, help="track ID to lock (default: auto, closest to center)")
-    ap.add_argument("--classes", type=int, nargs="*", default=None)
-    ap.add_argument("--conf", type=float, default=0.25)
-    ap.add_argument("--imgsz", type=int, default=640)
-    ap.add_argument("--hfov", type=float, default=60.0, help="horizontal field of view of the video camera [deg]")
-    ap.add_argument("--kp", type=float, default=4.0)
-    ap.add_argument("--ki", type=float, default=0.5)
-    ap.add_argument("--kd", type=float, default=0.1)
-    ap.add_argument("--tau", type=float, default=0.12, help="motor time constant [s]")
-    ap.add_argument("--max-rate", type=float, default=90.0, help="max gimbal rate [deg/s]")
-    ap.add_argument("--limit", type=float, default=45.0, help="gimbal angle limit [deg]")
-    ap.add_argument("--lost-frames", type=int, default=30, help="auto mode: re-pick target after this many lost frames")
-    ap.add_argument("--zoom", type=float, default=3.0, help="virtual gimbal camera zoom for the inset")
-    ap.add_argument("--device", default=None)
-    ap.add_argument("--out", default=None, help="output path without extension")
+    ap.add_argument("--source", required=True, help="video file or frame folder (same as given to track.py)")
+    ap.add_argument("--tracks", required=True, help="tracks csv from track.py")
+    ap.add_argument("--id", type=int, default=None, help="track ID to lock (default: longest-lived car)")
+    ap.add_argument("--car-cls", type=int, default=3, help="model class id of 'car' (VisDrone model: 3)")
+    ap.add_argument("--log", default="results/target_lock_log.csv")
+    ap.add_argument("--metrics", default="results/target_lock_metrics.csv")
+    ap.add_argument("--plot", default="assets/target_lock_error.png")
+    ap.add_argument("--gif", default="assets/target_lock_demo.gif")
+    ap.add_argument("--gif-max", type=int, default=80)
     args = ap.parse_args()
 
-    model = YOLO(args.weights)
-    cap = cv2.VideoCapture(args.source)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    dt = 1.0 / fps
-    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cx, cy = W / 2, H / 2
-    fx = cx / math.tan(math.radians(args.hfov / 2))  # focal length in pixels
-    fy = fx                                          # square pixels
-    out = Path(args.out or f"outputs/target_lock/{Path(args.source).stem}_lock")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(out) + ".mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
-    print(f"[1] {args.source}: {W}x{H} @ {fps:.1f} fps, fx=fy={fx:.0f}px (hfov={args.hfov} deg)")
-    print(f"    PID kp={args.kp} ki={args.ki} kd={args.kd}, motor tau={args.tau}s, max {args.max_rate} deg/s")
+    from track import read_frames
 
-    target = args.target_id
-    pan = tilt = pan_rate = tilt_rate = 0.0
-    pid_pan, pid_tilt = {"i": 0.0, "prev": None}, {"i": 0.0, "prev": None}
-    lost = 0
-    log = []
-    k = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        r = model.track(frame, persist=True, tracker="bytetrack.yaml", conf=args.conf, imgsz=args.imgsz,
-                        classes=args.classes, device=args.device, verbose=False)[0]
-        tracks = {}
-        if r.boxes.id is not None:
-            tracks = {tid: b for tid, b in zip(r.boxes.id.int().tolist(), r.boxes.xyxy.tolist())}
+    tracks = pd.read_csv(args.tracks)
+    _, img0 = next(read_frames(args.source, 1, 1))
+    H, W = img0.shape[:2]
+    frames = list(range(int(tracks.frame.min()), int(tracks.frame.max()) + 1))
+    if args.id is None:
+        target = int(tracks[tracks.cls == args.car_cls].groupby("id").size().idxmax())
+    else:
+        target = args.id
+    t = tracks[tracks.id == target]
+    if t.empty:
+        raise SystemExit(f"track ID {target} not in {args.tracks}")
+    target_xy = {int(r.frame): ((r.x1 + r.x2) / 2, (r.y1 + r.y2) / 2) for r in t.itertuples()}
+    print(f"[1] {W}x{H}, frames {frames[0]}-{frames[-1]}, target ID {target} "
+          f"(seen in {len(t)} frames, {t.frame.min()}-{t.frame.max()}), window {CFG['window']:.0%}, "
+          f"max rate {CFG['max_rate']} px/frame")
 
-        # auto target: closest to frame center (on start, or after being lost too long)
-        if args.target_id is None and tracks and (target is None or (target not in tracks and lost > args.lost_frames)):
-            target = min(tracks, key=lambda t: (tracks[t][0] + tracks[t][2] - W) ** 2 + (tracks[t][1] + tracks[t][3] - H) ** 2)
-            pid_pan, pid_tilt = {"i": 0.0, "prev": None}, {"i": 0.0, "prev": None}
-            print(f"    frame {k}: locked on ID {target}")
+    logs, mrows = {}, []
+    for name, g in CFG["gains"].items():
+        lg = simulate(target_xy, frames, (W, H), g)
+        logs[name] = lg
+        m = lock_metrics(lg, CFG["window"] * W)
+        mrows.append({"controller": name, **g, "target_id": target, **m})
+        print(f"    {name:7s} RMS(locked)={m['rms_locked_px']} px  RMS(after settle)={m['rms_after_settle_px']} px  "
+              f"locked={m['pct_locked']}%  settle={m['settle_frames']} frames ({m['settle_s']} s)")
+    for a, b in lost_segments(logs["PID"]):
+        print(f"    LOST frames {a}-{b}, re-acquired ID {target} at {b + 1}" if b < frames[-1] else
+              f"    LOST frames {a}-{b} (not re-acquired)")
 
-        for tid, (x1, y1, x2, y2) in tracks.items():
-            if tid != target:
-                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (160, 160, 160), 1)
-
-        row = {"frame": k, "t": k * dt, "target": target, "locked": 0, "dx": np.nan, "dy": np.nan,
-               "err_pan": np.nan, "err_tilt": np.nan}
-        if target in tracks:
-            lost = 0
-            x1, y1, x2, y2 = tracks[target]
-            tx, ty = (x1 + x2) / 2, (y1 + y2) / 2
-            dx, dy = tx - cx, ty - cy
-            err_pan = math.degrees(math.atan2(dx, fx)) - pan
-            err_tilt = math.degrees(math.atan2(dy, fy)) - tilt
-            cmd_pan = pid_step(err_pan, pid_pan, args.kp, args.ki, args.kd, dt)
-            cmd_tilt = pid_step(err_tilt, pid_tilt, args.kp, args.ki, args.kd, dt)
-            row.update(locked=1, dx=dx, dy=dy, err_pan=err_pan, err_tilt=err_tilt)
-            cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)
-            cv2.putText(frame, f"TARGET ID{target}", (int(x1), max(int(y1) - 6, 12)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-        else:
-            lost += 1
-            cmd_pan = cmd_tilt = 0.0  # hold: no new command, integrator frozen
-            pid_pan["prev"] = pid_tilt["prev"] = None
-
-        pan, pan_rate, cmd_pan = motor_step(pan, pan_rate, cmd_pan, dt, args.tau, args.max_rate, args.limit)
-        tilt, tilt_rate, cmd_tilt = motor_step(tilt, tilt_rate, cmd_tilt, dt, args.tau, args.max_rate, args.limit)
-        row.update(pan=pan, tilt=tilt, cmd_pan=cmd_pan, cmd_tilt=cmd_tilt)
-        log.append(row)
-
-        # aim point of the virtual gimbal in the video frame
-        ax, ay = cx + fx * math.tan(math.radians(pan)), cy + fy * math.tan(math.radians(tilt))
-
-        # inset: what the gimbal camera sees (crop around aim point, zoomed)
-        cw, ch = int(W / args.zoom), int(H / args.zoom)
-        x0 = int(np.clip(ax - cw / 2, 0, W - cw))
-        y0 = int(np.clip(ay - ch / 2, 0, H - ch))
-        inset = cv2.resize(frame[y0:y0 + ch, x0:x0 + cw], (W // 3, H // 3))
-        draw_cross(inset, inset.shape[1] / 2, inset.shape[0] / 2, 18, (0, 255, 0), 1)
-
-        draw_cross(frame, cx, cy, 10, (255, 255, 255), 1)       # video center
-        draw_cross(frame, ax, ay, 24, (0, 255, 0), 2)           # gimbal aim
-        if row["locked"]:
-            cv2.line(frame, (int(ax), int(ay)), (int(tx), int(ty)), (0, 255, 255), 1)
-        status = "LOCK" if row["locked"] else f"LOST {lost}"
-        lines = [f"{status}  ID={target}",
-                 f"dx={row['dx']:+.0f}px dy={row['dy']:+.0f}px" if row["locked"] else "dx=--  dy=--",
-                 f"err pan={row['err_pan']:+.2f} tilt={row['err_tilt']:+.2f} deg" if row["locked"] else "err --",
-                 f"pan={pan:+.1f} tilt={tilt:+.1f} deg",
-                 f"cmd pan={cmd_pan:+.1f} tilt={cmd_tilt:+.1f} deg/s"]
-        for i, s in enumerate(lines):
-            cv2.putText(frame, s, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
-            cv2.putText(frame, s, (10, 25 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1)
-        frame[10:10 + inset.shape[0], W - inset.shape[1] - 10:W - 10] = inset
-        cv2.rectangle(frame, (W - inset.shape[1] - 10, 10), (W - 10, 10 + inset.shape[0]), (0, 255, 0), 1)
-        writer.write(frame)
-
-        k += 1
-        if k % 50 == 0:
-            print(f"    frame {k}: {status}  pan={pan:+.1f} tilt={tilt:+.1f}  "
-                  f"err=({row['err_pan']:+.2f},{row['err_tilt']:+.2f}) deg")
-    cap.release()
-    writer.release()
-
-    df = pd.DataFrame(log)
-    df.to_csv(str(out) + "_log.csv", index=False)
-    locked = df[df["locked"] == 1]
-    print(f"[2] {k} frames, locked {len(locked)} ({100 * len(locked) / max(k, 1):.0f}%)")
-    if len(locked):
-        e = np.hypot(locked["err_pan"], locked["err_tilt"])
-        print(f"    pointing error: mean={e.mean():.2f} deg  median={e.median():.2f}  p95={e.quantile(0.95):.2f}")
-
-    fig, axs = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
-    axs[0].plot(df["t"], df["err_pan"], label="pan error")
-    axs[0].plot(df["t"], df["err_tilt"], label="tilt error")
-    axs[0].axhline(0, color="k", lw=0.5)
-    axs[0].set_ylabel("error [deg]")
-    axs[0].legend()
-    axs[0].grid(alpha=0.3)
-    axs[1].plot(df["t"], df["pan"], label="pan angle")
-    axs[1].plot(df["t"], df["tilt"], label="tilt angle")
-    axs[1].set_ylabel("gimbal angle [deg]")
-    axs[1].set_xlabel("time [s]")
-    axs[1].legend()
-    axs[1].grid(alpha=0.3)
-    fig.suptitle(f"Target lock, ID {target}")
-    fig.tight_layout()
-    fig.savefig(str(out) + "_error.png", dpi=130)
-    print(f"[3] saved -> {out}.mp4, {out}_error.png, {out}_log.csv")
+    Path(args.log).parent.mkdir(parents=True, exist_ok=True)
+    pd.concat([lg.assign(controller=n) for n, lg in logs.items()]).round(2).to_csv(args.log, index=False)
+    pd.DataFrame(mrows).to_csv(args.metrics, index=False)
+    plot_errors(logs, target, args.plot)
+    size = render_gif(args.source, logs["PID"], tracks, target, (W, H), CFG["gains"]["PID"], args.gif,
+                      gif_max=args.gif_max)
+    print(f"[2] saved -> {args.log}, {args.metrics}, {args.plot}, {args.gif} ({size / 1e6:.2f} MB)")
 
 
 if __name__ == "__main__":

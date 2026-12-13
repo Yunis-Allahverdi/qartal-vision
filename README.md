@@ -106,14 +106,51 @@ RGB person is skipped: recall never reaches 0.9.
 Person recall goes from ~0.95 at 60 m to ~0.91 at 130 m while the median person shrinks
 from ~16 px to ~11 px.
 
-## Tracking + target lock demo
+## Tracking & target-lock
 
-*(placeholder: GIF from `src/target_lock.py`)*
+VisDrone2019-VID-val sequence `uav0000117_02622_v` (349 frames, 2720×1530, night road scene),
+same RGB YOLO11n as above, ByteTrack, classes car + van, conf 0.25. GPU: RTX 3060 Laptop (6 GB).
 
-<!-- ![target lock](results/target_lock.gif) -->
+![ByteTrack tracking](assets/tracking_demo.gif)
 
-ByteTrack keeps IDs across frames; a simulated 2-axis gimbal (PID → rate command →
-first-order motor) keeps the locked target under the crosshair.
+**Tracking** (MOT metrics: cars only, IoU 0.5, VisDrone GT, tracker boxes in ignored regions
+dropped; unique IDs and track length count all car/van tracks). imgsz 640 is used for the demo:
+960 finds more cars but adds false positives, so MOTA drops.
+"FPS track" = `model.track` (pre-processing, inference, NMS, ByteTrack); "end-to-end" also
+includes JPEG decode of the 2.7K frames and drawing.
+
+<!-- table:tracking -->
+| sequence | imgsz | MOTA | IDF1 | ID switches | precision | recall | unique IDs | mean track len [frames] | FPS track | FPS end-to-end |
+|---|---|---|---|---|---|---|---|---|---|---|
+| uav0000117_02622_v | 640 | 0.371 | 0.556 | 52 | 0.712 | 0.645 | 158 | 28.5 | 33.0 | 25.9 |
+| uav0000117_02622_v | 960 | 0.276 | 0.543 | 56 | 0.632 | 0.695 | 206 | 26.4 | 29.5 | 25.7 |
+<!-- /table:tracking -->
+
+ByteTrack fragments tracks: 22 GT cars become 154 track IDs labelled car at least once (night,
+small cars, an undertrained detector with recall ~0.65), so IDs are short-lived and MOTA is low.
+
+**Target lock** (simulated gimbal). The gimbal view is a virtual window, 50% of the frame, moved
+over the full frame. Pixel error = target center − window center; a PID per axis (pan = x,
+tilt = y) outputs a rate in px/frame, clamped to ±30 px/frame (slew limit). If the target is
+lost, the last command is held for 15 frames (coast), and the same ID is re-acquired when it
+reappears. Target: the longest-lived car track (ID 23). Settle time = first lock until the error
+stays below 5% of the window width for 10 frames.
+
+![target lock](assets/target_lock_demo.gif)
+
+<!-- table:lock -->
+| controller | kp / ki / kd | RMS error (LOCKED) | RMS error (after settle) | % frames locked | settle time |
+|---|---|---|---|---|---|
+| P-only | 0.1 / 0 / 0 | 58.7 px | 37.9 px | 95.7% | 25 frames (0.83 s) |
+| PID | 0.1 / 0.03 / 0.3 | 50.6 px | 27.3 px | 95.7% | 36 frames (1.20 s) |
+<!-- /table:lock -->
+
+![pixel error, P-only vs PID](assets/target_lock_error.png)
+
+The I-term removes the steady lag of P-only (about +12 px in x while the camera drifts), at the cost
+of overshoot after the first slew, so PID settles later. Most of the remaining error comes from
+short camera pans and box jitter that no gain setting removes; with a faster gimbal (kp ≥ 0.3)
+P-only and PID are within ~1 px RMS on this track.
 
 ## Limitations
 
@@ -124,7 +161,10 @@ first-order motor) keeps the locked target under the crosshair.
 - Thermal estimates rest on few small targets: HIT-UAV has almost no objects below 8 px, so the
   low-pixel end of the thermal curve (and thermal N90) is poorly measured.
 - H_max assumes a nadir view and a fixed target footprint; oblique views change the apparent size.
-- The gimbal is simulated on pre-recorded video, not a real control loop.
+- The gimbal is simulated: a crop window moved over pre-recorded video with a pure rate limit,
+  no motor dynamics, latency or real camera. Gains are hand-tuned on one track.
+- Tracking is measured on one VisDrone sequence (night, 349 frames) with the RGB model only;
+  the frame rate is assumed to be 30 fps.
 
 ## How to run
 
@@ -149,7 +189,12 @@ python src/report_tables.py                                          # refresh R
 
 # demos
 python src/detect.py --source image_or_video
-python src/track.py --source video.mp4 --weights weights/visdrone_yolo11n.pt
-python src/target_lock.py --source video.mp4 --weights weights/visdrone_yolo11n.pt
+# tracking + target lock: VisDrone2019-VID-val zip (Google Drive link on
+# github.com/VisDrone/VisDrone-Dataset), sequences/ and annotations/ unpacked under data/visdrone_vid/
+SEQ=data/visdrone_vid/VisDrone2019-VID-val/sequences/uav0000117_02622_v
+python src/track.py --source $SEQ --weights weights/visdrone_yolo11n.pt --classes 3 4 --imgsz 640 --no-video --gif assets/tracking_demo.gif
+python src/track.py --source $SEQ --weights weights/visdrone_yolo11n.pt --classes 3 4 --imgsz 960 --no-video --tracks-csv outputs/tracks_960.csv
+python src/target_lock.py --source $SEQ --tracks results/tracks_uav0000117_02622_v.csv   # --id N to pick another track
+python src/report_tables.py
 python src/benchmark.py --weights yolo11n.pt --source image.jpg
 ```

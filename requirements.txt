@@ -9,3 +9,5 @@ onnxslim
 onnxruntime
 sahi
 pytest
+motmetrics
+lap
