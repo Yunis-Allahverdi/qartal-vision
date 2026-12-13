@@ -85,12 +85,15 @@ def upsert_csv(path, row, keys):
     df.to_csv(path, index=False)
 
 
-def track_stats(tracks):
-    """Unique IDs and mean track length (frames in which the ID was output)."""
+def track_stats(tracks, car_cls=3):
+    """Unique IDs (all classes, and IDs labelled car in at least one frame) and mean track
+    length over all IDs (frames in which the ID was output)."""
     if len(tracks) == 0:
-        return {"unique_ids": 0, "mean_track_len": 0.0}
+        return {"unique_ids_all": 0, "unique_ids_car": 0, "mean_track_len": 0.0}
     lens = tracks.groupby("id").size()
-    return {"unique_ids": int(lens.size), "mean_track_len": round(float(lens.mean()), 1)}
+    return {"unique_ids_all": int(lens.size),
+            "unique_ids_car": int(tracks.loc[tracks.cls == car_cls, "id"].nunique()),
+            "mean_track_len": round(float(lens.mean()), 1)}
 
 
 def load_visdrone_gt(path):
@@ -236,12 +239,12 @@ def main():
     tracks.to_csv(tracks_csv, index=False)
 
     warm = min(10, max(n_frames - 1, 0))  # skip CUDA warm-up frames in the FPS numbers
-    st = {"seq": seq, "imgsz": args.imgsz, "frames": n_frames, **track_stats(tracks),
+    st = {"seq": seq, "imgsz": args.imgsz, "frames": n_frames, **track_stats(tracks, args.car_cls),
           "fps_track": round(1 / np.mean(t_track[warm:]), 1),
           "fps_end_to_end": round(1 / np.mean(t_total[warm:]), 1),
           "frame_size": f"{W}x{H}", "device": dev_name}
     upsert_csv(args.stats_csv, st, keys=["seq", "imgsz"])
-    print(f"[2] {n_frames} frames, {st['unique_ids']} unique IDs, mean track length {st['mean_track_len']} frames")
+    print(f"[2] {n_frames} frames, {st['unique_ids_all']} unique IDs ({st['unique_ids_car']} car), mean track length {st['mean_track_len']} frames")
     print(f"    FPS: {st['fps_track']} (model.track incl. pre/post-processing + ByteTrack), "
           f"{st['fps_end_to_end']} end-to-end (incl. JPEG decode + drawing)")
     print(f"    saved -> {tracks_csv}, {args.stats_csv}" + (f", {out}" if out else ""))

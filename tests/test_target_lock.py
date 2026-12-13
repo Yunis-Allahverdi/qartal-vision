@@ -12,6 +12,8 @@ from target_lock import CFG, lock_metrics, lost_segments, new_pid, pid_step, sim
 
 W, H = 2000, 1000
 CENTER = (W / 2, H / 2)
+# gain sets that must converge; "PID kp=0.3" (same ratios, kd = 0.9) is known to oscillate
+STABLE = ["P-only", "PID", "P-only kp=0.3"]
 
 
 def run_pid_on_static_target(gains, steps=150, target=120.0, max_rate=CFG["max_rate"]):
@@ -25,8 +27,8 @@ def run_pid_on_static_target(gains, steps=150, target=120.0, max_rate=CFG["max_r
 
 
 def test_pid_error_shrinks_on_static_target():
-    for name, g in CFG["gains"].items():
-        e = run_pid_on_static_target(g)
+    for name in STABLE:
+        e = run_pid_on_static_target(CFG["gains"][name])
         assert e[-1] < 1.0, name                      # converges
         assert e[20] < e[0] and e[60] < e[0] / 2, name  # and shrinks along the way
 
@@ -44,13 +46,21 @@ def test_pid_output_clamped_and_no_windup():
 
 def test_simulate_static_target_converges_with_rate_limit():
     target = {f: (CENTER[0] + 400, CENTER[1] - 150) for f in range(1, 201)}
-    for g in CFG["gains"].values():
-        lg = simulate(target, range(1, 201), (W, H), g)
+    for name in STABLE:
+        lg = simulate(target, range(1, 201), (W, H), CFG["gains"][name])
         assert (lg.state == "LOCKED").all()
         assert lg[["cmd_x", "cmd_y"]].abs().to_numpy().max() <= CFG["max_rate"] + 1e-9
         assert np.hypot(lg.err_x.iloc[-1], lg.err_y.iloc[-1]) < 1.0
         m = lock_metrics(lg, CFG["window"] * W)
         assert m["pct_locked"] == 100.0 and m["settle_frames"] > 0
+
+
+def test_same_ratio_pid_at_kp03_oscillates_but_stays_bounded():
+    # kd = 0.9 at 1-frame steps destabilizes the loop; the slew limit keeps it bounded
+    # (full-slew swing across the target every frame)
+    e = run_pid_on_static_target(CFG["gains"]["PID kp=0.3"], steps=300)
+    assert e[-50:].max() > 20.0                     # never settles
+    assert e[-50:].max() <= CFG["max_rate"] + 1e-9  # but bounded by the rate limit
 
 
 def test_search_lost_coast_and_reacquire():

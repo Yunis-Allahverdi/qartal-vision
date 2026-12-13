@@ -33,11 +33,14 @@ CFG = {
     "max_rate": 30.0,       # slew limit [px/frame] (full-frame px; 900 px/s at 30 fps)
     "coast_frames": 15,     # after loss: hold the last command this many frames, then stop
     "i_limit": 1500.0,      # integral clamp [px*frame] (anti-windup)
-    "gains": {              # hand-tuned, dt = 1 frame; same kp so only I and D differ.
-        # kp = 0.1 = a slow gimbal. At kp >= 0.3 P-only and PID are within ~1 px on this track:
-        # the error is then dominated by short camera-pan bursts and detection jitter.
+    "gains": {              # hand-tuned, dt = 1 frame; pairs share kp so only I and D differ.
+        # kp = 0.1 = a slow gimbal (plot + GIF). kp = 0.3 uses the same ki/kp and kd/kp ratios.
+        # NOTE: "PID kp=0.3" is unstable at 1-frame steps (kd = 0.9, max |pole| ~1.08); the rate
+        # limit turns it into a bounded frame-to-frame oscillation. Kept as a reported comparison.
         "P-only": {"kp": 0.1, "ki": 0.0, "kd": 0.0},
         "PID": {"kp": 0.1, "ki": 0.03, "kd": 0.3},
+        "P-only kp=0.3": {"kp": 0.3, "ki": 0.0, "kd": 0.0},
+        "PID kp=0.3": {"kp": 0.3, "ki": 0.09, "kd": 0.9},
     },
     "settle_tol": 0.05,     # settled when |error| < 5% of window width ...
     "settle_hold": 10,      # ... for this many consecutive LOCKED frames
@@ -111,7 +114,8 @@ def lock_metrics(log, window_w, cfg=CFG):
     """RMS error while LOCKED, % locked (from first to last sighting), settle time after first lock."""
     locked = log[log.state == "LOCKED"]
     if locked.empty:
-        return {"rms_locked_px": np.nan, "rms_after_settle_px": np.nan, "pct_locked": 0.0,
+        return {"rms_locked_px": np.nan, "rms_after_settle_px": np.nan,
+                "rms_locked_pct_win": np.nan, "rms_after_settle_pct_win": np.nan, "pct_locked": 0.0,
                 "settle_frames": np.nan, "settle_s": np.nan}
     e = np.hypot(locked.err_x, locked.err_y).values
     span = log[(log.frame >= locked.frame.min()) & (log.frame <= locked.frame.max())]
@@ -123,8 +127,11 @@ def lock_metrics(log, window_w, cfg=CFG):
             break
     after = locked[locked.frame >= locked.frame.iloc[0] + settle] if not np.isnan(settle) else locked.iloc[:0]
     rms_after = float(np.sqrt(np.mean(after.err_x ** 2 + after.err_y ** 2))) if len(after) else np.nan
-    return {"rms_locked_px": round(float(np.sqrt(np.mean(e ** 2))), 1),
+    rms = float(np.sqrt(np.mean(e ** 2)))
+    return {"rms_locked_px": round(rms, 1),
             "rms_after_settle_px": round(rms_after, 1),
+            "rms_locked_pct_win": round(100 * rms / window_w, 1),          # % of window width
+            "rms_after_settle_pct_win": round(100 * rms_after / window_w, 1),
             "pct_locked": round(100 * len(locked) / len(span), 1),
             "settle_frames": settle,
             "settle_s": round(settle / cfg["fps"], 2) if not np.isnan(settle) else np.nan}
@@ -287,7 +294,7 @@ def main():
         logs[name] = lg
         m = lock_metrics(lg, CFG["window"] * W)
         mrows.append({"controller": name, **g, "target_id": target, **m})
-        print(f"    {name:7s} RMS(locked)={m['rms_locked_px']} px  RMS(after settle)={m['rms_after_settle_px']} px  "
+        print(f"    {name:13s} RMS(locked)={m['rms_locked_px']} px  RMS(after settle)={m['rms_after_settle_px']} px  "
               f"locked={m['pct_locked']}%  settle={m['settle_frames']} frames ({m['settle_s']} s)")
     for a, b in lost_segments(logs["PID"]):
         print(f"    LOST frames {a}-{b}, re-acquired ID {target} at {b + 1}" if b < frames[-1] else

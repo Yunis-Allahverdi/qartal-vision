@@ -72,15 +72,16 @@ def altitude_md(alt):
 def tracking_table(stats, metrics):
     d = stats.merge(metrics, on=["seq", "imgsz"], how="left").sort_values("imgsz")
     rows = [[r["seq"], r["imgsz"], f"{r['mota']:.3f}", f"{r['idf1']:.3f}", int(r["num_switches"]),
-             f"{r['precision']:.3f}", f"{r['recall']:.3f}", r["unique_ids"], r["mean_track_len"],
+             f"{r['precision']:.3f}", f"{r['recall']:.3f}", int(r["num_unique_objects"]), r["unique_ids_car"],
              r["fps_track"], r["fps_end_to_end"]] for _, r in d.iterrows()]
     return md_table(["sequence", "imgsz", "MOTA", "IDF1", "ID switches", "precision", "recall",
-                     "unique IDs", "mean track len [frames]", "FPS track", "FPS end-to-end"], rows)
+                     "GT cars", "car track IDs", "FPS track", "FPS end-to-end"], rows)
 
 
 def lock_table(lock):
-    rows = [[r["controller"], f"{r['kp']:g} / {r['ki']:g} / {r['kd']:g}", f"{r['rms_locked_px']:.1f} px",
-             f"{r['rms_after_settle_px']:.1f} px", f"{r['pct_locked']:.1f}%",
+    rows = [[r["controller"], f"{r['kp']:g} / {r['ki']:g} / {r['kd']:g}",
+             f"{r['rms_locked_px']:.1f} px ({r['rms_locked_pct_win']:.1f}%)",
+             f"{r['rms_after_settle_px']:.1f} px ({r['rms_after_settle_pct_win']:.1f}%)", f"{r['pct_locked']:.1f}%",
              f"{r['settle_frames']:.0f} frames ({r['settle_s']:.2f} s)"] for _, r in lock.iterrows()]
     return md_table(["controller", "kp / ki / kd", "RMS error (LOCKED)", "RMS error (after settle)",
                      "% frames locked", "settle time"], rows)

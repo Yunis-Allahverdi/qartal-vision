@@ -109,48 +109,55 @@ from ~16 px to ~11 px.
 ## Tracking & target-lock
 
 VisDrone2019-VID-val sequence `uav0000117_02622_v` (349 frames, 2720×1530, night road scene),
-same RGB YOLO11n as above, ByteTrack, classes car + van, conf 0.25. GPU: RTX 3060 Laptop (6 GB).
+same RGB YOLO11n as above, ByteTrack, classes car + van, conf 0.25, imgsz 640.
+Speed: ~33 FPS tracking / ~26 FPS end-to-end on an RTX 3060 Laptop (6 GB).
 
 ![ByteTrack tracking](assets/tracking_demo.gif)
 
 **Tracking** (MOT metrics: cars only, IoU 0.5, VisDrone GT, tracker boxes in ignored regions
-dropped; unique IDs and track length count all car/van tracks). imgsz 640 is used for the demo:
-960 finds more cars but adds false positives, so MOTA drops.
+dropped). "GT cars" = distinct GT car IDs; "car track IDs" = tracker IDs labelled car in at least
+one frame (all car + van IDs and mean track length are in `results/tracking_stats.csv`).
+imgsz 640 is used for the demo: 960 finds more cars but adds false positives, so MOTA drops.
 "FPS track" = `model.track` (pre-processing, inference, NMS, ByteTrack); "end-to-end" also
 includes JPEG decode of the 2.7K frames and drawing.
 
 <!-- table:tracking -->
-| sequence | imgsz | MOTA | IDF1 | ID switches | precision | recall | unique IDs | mean track len [frames] | FPS track | FPS end-to-end |
+| sequence | imgsz | MOTA | IDF1 | ID switches | precision | recall | GT cars | car track IDs | FPS track | FPS end-to-end |
 |---|---|---|---|---|---|---|---|---|---|---|
-| uav0000117_02622_v | 640 | 0.371 | 0.556 | 52 | 0.712 | 0.645 | 158 | 28.5 | 33.0 | 25.9 |
-| uav0000117_02622_v | 960 | 0.276 | 0.543 | 56 | 0.632 | 0.695 | 206 | 26.4 | 29.5 | 25.7 |
+| uav0000117_02622_v | 640 | 0.371 | 0.556 | 52 | 0.712 | 0.645 | 22 | 154 | 33.0 | 25.9 |
+| uav0000117_02622_v | 960 | 0.276 | 0.543 | 56 | 0.632 | 0.695 | 22 | 197 | 29.5 | 25.7 |
 <!-- /table:tracking -->
 
-ByteTrack fragments tracks: 22 GT cars become 154 track IDs labelled car at least once (night,
-small cars, an undertrained detector with recall ~0.65), so IDs are short-lived and MOTA is low.
+ByteTrack fragments tracks: 22 GT cars vs 154 car track IDs at imgsz 640 (night, small cars, an
+undertrained detector with recall ~0.65), so IDs are short-lived and MOTA is low.
 
 **Target lock** (simulated gimbal). The gimbal view is a virtual window, 50% of the frame, moved
 over the full frame. Pixel error = target center − window center; a PID per axis (pan = x,
 tilt = y) outputs a rate in px/frame, clamped to ±30 px/frame (slew limit). If the target is
 lost, the last command is held for 15 frames (coast), and the same ID is re-acquired when it
 reappears. Target: the longest-lived car track (ID 23). Settle time = first lock until the error
-stays below 5% of the window width for 10 frames.
+stays below 5% of the window width for 10 frames. RMS error in brackets: % of the crop-window
+width (1360 px). The kp = 0.3 rows use the same ki/kp and kd/kp ratios as the kp = 0.1 PID.
 
 ![target lock](assets/target_lock_demo.gif)
 
 <!-- table:lock -->
 | controller | kp / ki / kd | RMS error (LOCKED) | RMS error (after settle) | % frames locked | settle time |
 |---|---|---|---|---|---|
-| P-only | 0.1 / 0 / 0 | 58.7 px | 37.9 px | 95.7% | 25 frames (0.83 s) |
-| PID | 0.1 / 0.03 / 0.3 | 50.6 px | 27.3 px | 95.7% | 36 frames (1.20 s) |
+| P-only | 0.1 / 0 / 0 | 58.7 px (4.3%) | 37.9 px (2.8%) | 95.7% | 25 frames (0.83 s) |
+| PID | 0.1 / 0.03 / 0.3 | 50.6 px (3.7%) | 27.3 px (2.0%) | 95.7% | 36 frames (1.20 s) |
+| P-only kp=0.3 | 0.3 / 0 / 0 | 43.7 px (3.2%) | 21.8 px (1.6%) | 95.7% | 10 frames (0.33 s) |
+| PID kp=0.3 | 0.3 / 0.09 / 0.9 | 50.8 px (3.7%) | 34.0 px (2.5%) | 95.7% | 10 frames (0.33 s) |
 <!-- /table:lock -->
 
 ![pixel error, P-only vs PID](assets/target_lock_error.png)
 
 The I-term removes the steady lag of P-only (about +12 px in x while the camera drifts), at the cost
-of overshoot after the first slew, so PID settles later. Most of the remaining error comes from
-short camera pans and box jitter that no gain setting removes; with a faster gimbal (kp ≥ 0.3)
-P-only and PID are within ~1 px RMS on this track.
+of overshoot after the first slew, so PID settles later (plot: kp = 0.1).
+At kp = 0.3 the remaining error (~22 px, 1.6% of the window) is dominated by detection box jitter
+and camera-pan bursts, not by controller lag: the I-term alone changes it by <1 px (22.4 vs
+21.8 px after settle). With D at the same ratio (kd = 0.9) the loop is unstable at 1-frame steps
+and only the slew limit keeps it bounded (a frame-to-frame oscillation), hence 34.0 px.
 
 ## Limitations
 

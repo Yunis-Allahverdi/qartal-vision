@@ -1,3 +1,5 @@
-controller,kp,ki,kd,target_id,rms_locked_px,rms_after_settle_px,pct_locked,settle_frames,settle_s
-P-only,0.1,0.0,0.0,23,58.7,37.9,95.7,25,0.83
-PID,0.1,0.03,0.3,23,50.6,27.3,95.7,36,1.2
+controller,kp,ki,kd,target_id,rms_locked_px,rms_after_settle_px,rms_locked_pct_win,rms_after_settle_pct_win,pct_locked,settle_frames,settle_s
+P-only,0.1,0.0,0.0,23,58.7,37.9,4.3,2.8,95.7,25,0.83
+PID,0.1,0.03,0.3,23,50.6,27.3,3.7,2.0,95.7,36,1.2
+P-only kp=0.3,0.3,0.0,0.0,23,43.7,21.8,3.2,1.6,95.7,10,0.33
+PID kp=0.3,0.3,0.09,0.9,23,50.8,34.0,3.7,2.5,95.7,10,0.33
