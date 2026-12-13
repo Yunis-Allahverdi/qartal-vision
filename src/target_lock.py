@@ -20,6 +20,10 @@ Outputs:
 Example:
     python src/target_lock.py --source data/visdrone_vid/VisDrone2019-VID-val/sequences/uav0000117_02622_v \
         --tracks results/tracks_uav0000117_02622_v.csv
+    # a video tracked with --crop: pass the same crop (the gimbal moves inside the cropped frame)
+    python src/target_lock.py --source data/baku/baku_static.mp4 --tracks outputs/baku/tracks_seg_960.csv \
+        --crop 900 972 1920 1188 --id 10 --gif assets/baku_target_lock.gif --gif-fps 8.33 --gif-max 75 \
+        --log outputs/baku/lock_log.csv --metrics outputs/baku/lock_metrics.csv --plot outputs/baku/lock_error.png
 """
 import argparse
 from pathlib import Path
@@ -195,7 +199,7 @@ def plot_errors(logs, target, out_png):
 
 
 def render_gif(source, log, tracks, target, frame_wh, gains, out_gif, gif_fps=10, gif_max=80, width=640,
-               cfg=CFG):
+               cfg=CFG, crop=None):
     """Window view of the gimbal (from the log) with crosshair, target box, state and error."""
     from track import read_frames, save_gif
 
@@ -209,7 +213,7 @@ def render_gif(source, log, tracks, target, frame_wh, gains, out_gif, gif_fps=10
     first = int(log.frame.iloc[0])
     frames = []
     lost_n = 0
-    for k, img in read_frames(source, first, step * gif_max):
+    for k, img in read_frames(source, first, step * gif_max, crop):
         row = logi.loc[k]
         lost_n = lost_n + 1 if row.state == "LOST" else 0
         if (k - first) % step:
@@ -254,7 +258,7 @@ def render_gif(source, log, tracks, target, frame_wh, gains, out_gif, gif_fps=10
         view[height - mh - 6:height - 6, width - mw - 6:width - 6] = mini
         cv2.rectangle(view, (width - mw - 7, height - mh - 7), (width - 6, height - 6), (255, 255, 255), 1)
         frames.append(view)
-    return save_gif(frames, out_gif, fps=gif_fps, denoise=False)
+    return save_gif(frames, out_gif, fps=cfg["fps"] / step, denoise=False)  # real-time playback
 
 
 def main():
@@ -268,12 +272,21 @@ def main():
     ap.add_argument("--plot", default="assets/target_lock_error.png")
     ap.add_argument("--gif", default="assets/target_lock_demo.gif")
     ap.add_argument("--gif-max", type=int, default=80)
+    ap.add_argument("--gif-fps", type=float, default=10.0, help="GIF keeps every round(fps / gif_fps)-th frame")
+    ap.add_argument("--crop", type=int, nargs=4, default=None, metavar=("X", "Y", "W", "H"),
+                    help="same crop as given to track.py")
     args = ap.parse_args()
 
     from track import read_frames
 
+    src = Path(args.source)
+    cfg = dict(CFG)
+    if src.is_file():                               # video: use its own frame rate
+        cap = cv2.VideoCapture(str(src))
+        cfg["fps"] = cap.get(cv2.CAP_PROP_FPS) or CFG["fps"]
+        cap.release()
     tracks = pd.read_csv(args.tracks)
-    _, img0 = next(read_frames(args.source, 1, 1))
+    _, img0 = next(read_frames(args.source, 1, 1, args.crop))
     H, W = img0.shape[:2]
     frames = list(range(int(tracks.frame.min()), int(tracks.frame.max()) + 1))
     if args.id is None:
@@ -290,9 +303,9 @@ def main():
 
     logs, mrows = {}, []
     for name, g in CFG["gains"].items():
-        lg = simulate(target_xy, frames, (W, H), g)
+        lg = simulate(target_xy, frames, (W, H), g, cfg)
         logs[name] = lg
-        m = lock_metrics(lg, CFG["window"] * W)
+        m = lock_metrics(lg, cfg["window"] * W, cfg)
         mrows.append({"controller": name, **g, "target_id": target, **m})
         print(f"    {name:13s} RMS(locked)={m['rms_locked_px']} px  RMS(after settle)={m['rms_after_settle_px']} px  "
               f"locked={m['pct_locked']}%  settle={m['settle_frames']} frames ({m['settle_s']} s)")
@@ -305,7 +318,7 @@ def main():
     pd.DataFrame(mrows).to_csv(args.metrics, index=False)
     plot_errors(logs, target, args.plot)
     size = render_gif(args.source, logs["PID"], tracks, target, (W, H), CFG["gains"]["PID"], args.gif,
-                      gif_max=args.gif_max)
+                      gif_fps=args.gif_fps, gif_max=args.gif_max, cfg=cfg, crop=args.crop)
     print(f"[2] saved -> {args.log}, {args.metrics}, {args.plot}, {args.gif} ({size / 1e6:.2f} MB)")
 
 

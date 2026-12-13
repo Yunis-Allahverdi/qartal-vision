@@ -159,6 +159,36 @@ and camera-pan bursts, not by controller lag: the I-term alone changes it by <1 
 21.8 px after settle). With D at the same ratio (kd = 0.9) the loop is unstable at 1-frame steps
 and only the slew limit keeps it bounded (a frame-to-frame oscillation), hence 34.0 px.
 
+## Baku demo
+
+**Elevated static camera, not UAV footage.** A qualitative demo on a real night street in Baku:
+same VisDrone YOLO11n + ByteTrack + simulated gimbal as above, classes car / van / truck / bus,
+conf 0.25, imgsz 960. There is no ground truth, so there are no metrics.
+
+- Source: 3840×2160, 25 fps, 40 s. Tracked region: the road, crop x = 900, y = 972, 1920 × 1188 px
+  (the lower 55% of the frame, narrowed to the road).
+- Why crop: YOLO resizes the long side of the image to imgsz. The full 4K frame at imgsz 960 is
+  scaled by 960/3840 = 0.25, the 1920 px wide crop by 960/1920 = 0.5, so every car gets
+  **2.0× the pixels per side** at the same imgsz (median car: ~17 px → ~34 px in the model input).
+- imgsz 960 vs 640 (on the crop, whole video): 960 finds more vehicles (54.6 vs 46.5 boxes per frame),
+  mainly the far end of the queue, where the smallest 10% of cars are ≤ 35 px in the crop
+  (~18 px in the model input at 960 vs ~12 px at 640). Its tracks also last longer (mean 140 vs
+  105 frames) with fewer IDs (394 vs 446). 960 adds some overlapping boxes on the near
+  lane, but it looks better overall.
+- Segment: frames 701–925 (28.0–37.0 s, 9 s), the busiest stretch (~18 moving vehicles per frame).
+  GIFs play at real speed (every 3rd frame, 8.3 fps).
+
+![Baku: ByteTrack tracking](assets/baku_demo.gif)
+
+Target lock on car ID 10 (it crosses the crop and is seen in 220 of 225 frames). Same gimbal
+simulation as above (window 50% of the crop, PID kp = 0.1 / ki = 0.03 / kd = 0.3). One-frame
+detection drop-outs show as LOST, then the same ID is re-acquired.
+
+![Baku: target lock](assets/baku_target_lock.gif)
+
+Baku demo footage: Zulfugar Karimov via [Pexels](https://www.pexels.com/video/baku-nightlife-illuminated-streets-and-architecture-32333084/)
+(free license). Detection, tracking and target-lock: this project.
+
 ## Limitations
 
 - RGB and thermal use different datasets, scenes and training lengths, so the RGB vs thermal
@@ -203,5 +233,8 @@ python src/track.py --source $SEQ --weights weights/visdrone_yolo11n.pt --classe
 python src/track.py --source $SEQ --weights weights/visdrone_yolo11n.pt --classes 3 4 --imgsz 960 --no-video --tracks-csv outputs/tracks_960.csv
 python src/target_lock.py --source $SEQ --tracks results/tracks_uav0000117_02622_v.csv   # --id N to pick another track
 python src/report_tables.py
+# Baku demo (Pexels video in data/baku/, not in git): crop to the road, 9 s segment, car ID 10
+python src/track.py --source data/baku/baku_static.mp4 --weights weights/visdrone_yolo11n.pt --classes 3 4 5 8 --imgsz 960 --crop 900 972 1920 1188 --start 701 --max-frames 225 --no-video --tracks-csv outputs/baku/tracks_seg_960.csv --stats-csv outputs/baku/stats_seg.csv --gif assets/baku_demo.gif --gif-fps 8.33 --gif-max 75
+python src/target_lock.py --source data/baku/baku_static.mp4 --tracks outputs/baku/tracks_seg_960.csv --crop 900 972 1920 1188 --id 10 --log outputs/baku/lock_log.csv --metrics outputs/baku/lock_metrics.csv --plot outputs/baku/lock_error.png --gif assets/baku_target_lock.gif --gif-fps 8.33 --gif-max 75
 python src/benchmark.py --weights yolo11n.pt --source image.jpg
 ```

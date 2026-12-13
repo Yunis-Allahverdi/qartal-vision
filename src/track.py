@@ -7,6 +7,7 @@ Outputs:
     --gif PATH                   short README GIF (640 px wide, ~10 fps, <= --gif-max frames)
     --gt PATH                    VisDrone VID/MOT annotation txt -> results/tracking_metrics.csv
                                  (MOTA, IDF1, ID switches with motmetrics, cars only, IoU 0.5)
+    --crop X Y W H               track only this region of each frame (boxes in crop coordinates)
 
 For a VisDrone sequence folder (.../sequences/<seq>/) the GT is found automatically in
 .../annotations/<seq>.txt.
@@ -15,6 +16,9 @@ Examples:
     python src/track.py --source flight.mp4 --weights weights/visdrone_yolo11n.pt --classes 3 4
     python src/track.py --source data/visdrone_vid/VisDrone2019-VID-val/sequences/uav0000117_02622_v \
         --weights weights/visdrone_yolo11n.pt --classes 3 4 --imgsz 960 --gif assets/tracking_demo.gif
+    python src/track.py --source data/baku/baku_static.mp4 --weights weights/visdrone_yolo11n.pt \
+        --classes 3 4 5 8 --imgsz 960 --crop 900 972 1920 1188 --start 701 --max-frames 225 \
+        --gif assets/baku_demo.gif --gif-fps 8.33 --gif-max 75
 """
 import argparse
 import time
@@ -35,8 +39,14 @@ def color_for(tid):
     return (int(37 * tid) % 255, int(17 * tid + 80) % 255, int(91 * tid + 160) % 255)
 
 
-def read_frames(source, start=1, max_frames=None):
-    """Yield (frame_no, image) from a video file or a folder of images. frame_no is 1-based."""
+def read_frames(source, start=1, max_frames=None, crop=None):
+    """Yield (frame_no, image) from a video file or a folder of images. frame_no is 1-based.
+    crop = (x, y, w, h): yield only that region."""
+    if crop is not None:
+        x, y, w, h = crop
+        for k, img in read_frames(source, start, max_frames):
+            yield k, img[y:y + h, x:x + w]
+        return
     src = Path(source)
     if src.is_dir():
         files = sorted(p for p in src.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
@@ -158,6 +168,8 @@ def main():
     ap.add_argument("--gt", default=None, help="VisDrone annotation txt (auto for VisDrone sequence folders)")
     ap.add_argument("--metrics-csv", default="results/tracking_metrics.csv")
     ap.add_argument("--car-cls", type=int, default=3, help="model class id of 'car' (VisDrone model: 3)")
+    ap.add_argument("--crop", type=int, nargs=4, default=None, metavar=("X", "Y", "W", "H"),
+                    help="track only this region (full-frame px)")
     args = ap.parse_args()
 
     from ultralytics import YOLO
@@ -185,7 +197,7 @@ def main():
     rows = []
     n_frames, t_track, t_total = 0, [], []
     t0 = time.perf_counter()
-    for k, frame in read_frames(args.source, args.start, args.max_frames):
+    for k, frame in read_frames(args.source, args.start, args.max_frames, args.crop):
         tf = time.perf_counter()
         H, W = frame.shape[:2]
         th = max(2, W // 640)              # line thickness that survives downscaling to 640 px
@@ -250,7 +262,7 @@ def main():
     print(f"    saved -> {tracks_csv}, {args.stats_csv}" + (f", {out}" if out else ""))
 
     if args.gif and gif_frames:
-        size = save_gif(gif_frames, args.gif, fps=args.gif_fps)
+        size = save_gif(gif_frames, args.gif, fps=fps / gif_step)  # real-time playback speed
         print(f"    GIF {len(gif_frames)} frames -> {args.gif} ({size / 1e6:.2f} MB)"
               + ("  WARNING: > 8 MB, lower --gif-max" if size > 8e6 else ""))
 
