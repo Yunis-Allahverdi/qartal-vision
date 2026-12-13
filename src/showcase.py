@@ -2,7 +2,7 @@
 
 Tracks come from track.py run with --crop; boxes are shifted back to full-frame coordinates and
 drawn on the downscaled full frame: boxes + IDs + short trails, one target-locked car (crosshair,
-LOCKED/LOST), a dashed outline of the detection region, a project tag and the footage credit.
+LOCKED/LOST), a dashed outline of the detection region and a project tag.
 
 Window: the --seconds long window starting at or after --from-s with the highest mean vehicle
 speed (track displacement, px/frame). Target: the car with the largest net displacement among
@@ -29,7 +29,6 @@ from target_lock import draw_cross
 from track import color_for, read_frames
 
 TAG = "QartalVision — YOLO11n + ByteTrack | github.com/Yunis-Allahverdi/qartal-vision"
-CREDIT = "Footage: Zulfugar Karimov / Pexels"
 FONT = "C:/Windows/Fonts/segoeui.ttf"
 
 
@@ -59,11 +58,11 @@ def pick_target(w, n_frames, car_cls=3):
 
 
 def text_overlay(W, H):
-    """Static RGBA overlay: project tag (top right) and credit (bottom left) on dark pills."""
+    """Static RGBA overlay: project tag (top right) on a dark pill."""
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
     f = ImageFont.truetype(FONT, 20)
-    for txt, right, top in ((TAG, True, True), (CREDIT, False, False)):
+    for txt, right, top in ((TAG, True, True),):
         x0, y0, x1, y1 = d.textbbox((0, 0), txt, font=f)
         tw, th = x1 - x0, y1 - y0
         x = W - tw - 30 if right else 30
