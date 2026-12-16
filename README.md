@@ -106,6 +106,23 @@ RGB person is skipped: recall never reaches 0.9.
 Person recall goes from ~0.95 at 60 m to ~0.91 at 130 m while the median person shrinks
 from ~16 px to ~11 px.
 
+## Why YOLO11n and not YOLO26n?
+
+Same Kaggle setup, only the model changed:
+
+| | YOLO11n | YOLO26n |
+|---|---|---|
+| VisDrone mAP50 | 0.313 | 0.309 |
+| HIT-UAV mAP50 | 0.838 | 0.803 |
+| N90 RGB car | ~54 px | ~55 px |
+| N90 thermal car | ~18 px | ~21 px |
+| N90 thermal person | ~11 px | ~11 px |
+| Train time VisDrone (T4) | 52 min | 69 min |
+
+Decision rule set before the run: switch if mAP50 improves by ≥ 2 points on both datasets
+or N90 drops by ≥ 15%. Neither happened, so YOLO11n stays. Single run per model; YOLO26 uses a
+different optimizer and may benefit from a longer schedule.
+
 ## Tracking & target-lock
 
 VisDrone2019-VID-val sequence `uav0000117_02622_v` (349 frames, 2720×1530, night road scene),
