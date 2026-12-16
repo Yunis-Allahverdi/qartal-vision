@@ -123,6 +123,8 @@ Decision rule set before the run: switch if mAP50 improves by ≥ 2 points on bo
 or N90 drops by ≥ 15%. Neither happened, so YOLO11n stays. Single run per model; YOLO26 uses a
 different optimizer and may benefit from a longer schedule.
 
+Raw YOLO26n outputs: [results/yolo26/](results/yolo26/)
+
 ## Tracking & target-lock
 
 VisDrone2019-VID-val sequence `uav0000117_02622_v` (349 frames, 2720×1530, night road scene),

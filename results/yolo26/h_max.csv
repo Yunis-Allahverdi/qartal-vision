@@ -1,0 +1,4 @@
+camera,modality,class,length_m,width_m,L_eff_m,f_mm,p_um,N90_px,GSD_at_Hmax_cm,H_max_m
+RGB 4.5mm / 1.55um,rgb,car,4.5,1.8,2.846,4.5,1.55,55.42,5.14,149.1
+Thermal 640x512 13mm / 12um,thermal,person,0.5,0.3,0.387,13.0,12.0,10.7,3.62,39.2
+Thermal 640x512 13mm / 12um,thermal,car,4.5,1.8,2.846,13.0,12.0,21.17,13.44,145.6

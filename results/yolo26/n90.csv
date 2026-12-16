@@ -1,0 +1,5 @@
+modality,class,n90_px,note,max_recall,n_gt,n_below_n90
+rgb,car,55.42,,0.952,14064,10919
+rgb,person,,never,0.85,13969,
+thermal,car,21.17,,1.0,1339,77
+thermal,person,10.7,,0.95,2611,267
