@@ -1,6 +1,5 @@
 # QartalVision: How High Can a Drone See? RGB vs Thermal Pixels-on-Target Analysis
 
-*"Qartal" means eagle in Azerbaijani.*
 
 ## Problem
 
